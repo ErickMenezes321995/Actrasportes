@@ -28,6 +28,7 @@ import { useParams } from "react-router-dom";
 import jsPDF from "jspdf";
 import autoTable from "jspdf-autotable";
 import ModalAdiantamento from "../../components/historicoviagem/ModalAdiantamento";
+import ModalEditarTransacao, { DadosEdicaoTransacao } from "../../components/historicoviagem/ModalEditarTransacao";
 import ModalNovaReceita from "../../components/historicoviagem/ModalNovaReceita";
 import ModalNovaDespesa, { NovaDespesaPayload } from "../../components/historicoviagem/ModalNovaDespesa";
 import { useNavigate } from "react-router-dom";
@@ -57,6 +58,28 @@ interface Viagem {
   odometro?: number;
 }
 
+const obterDataCivilTransacao = (valor: string): Date | null => {
+  const dataIso = valor.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  const dataBrasileira = valor.match(/^(\d{2})\/(\d{2})\/(\d{4})/);
+  const ano = dataIso ? Number(dataIso[1]) : dataBrasileira ? Number(dataBrasileira[3]) : null;
+  const mes = dataIso ? Number(dataIso[2]) : dataBrasileira ? Number(dataBrasileira[2]) : null;
+  const dia = dataIso ? Number(dataIso[3]) : dataBrasileira ? Number(dataBrasileira[1]) : null;
+
+  if (ano !== null && mes !== null && dia !== null) {
+    const data = new Date(ano, mes - 1, dia);
+    if (data.getFullYear() === ano && data.getMonth() === mes - 1 && data.getDate() === dia) return data;
+    return null;
+  }
+
+  const data = new Date(valor);
+  return Number.isNaN(data.getTime()) ? null : data;
+};
+
+const formatarDataTransacao = (valor: string): string => {
+  const data = obterDataCivilTransacao(valor);
+  return data ? data.toLocaleDateString("pt-BR") : valor;
+};
+
 
 
 const Historico = () => {
@@ -68,6 +91,15 @@ const Historico = () => {
   const { isOpen, onOpen, onClose } = useDisclosure();
   const [isModalNovaReceitaOpen, setIsModalNovaReceitaOpen] = useState(false);
   const [isModalNovaDespesaOpen, setIsModalNovaDespesaOpen] = useState(false);
+  const [transacaoEmEdicao, setTransacaoEmEdicao] = useState<Transacao | null>(null);
+  const [dadosEdicaoTransacao, setDadosEdicaoTransacao] = useState<DadosEdicaoTransacao>({
+    data: "",
+    descricao: "",
+    tipo: "Despesa" as TipoTransacao,
+    valor: "",
+    responsavel: "",
+  });
+  const [isSalvandoEdicaoTransacao, setIsSalvandoEdicaoTransacao] = useState(false);
   const [idParaDeletar, setIdParaDeletar] = useState<number | null>(null);
   const {
     isOpen: isConfirmOpen,
@@ -231,6 +263,15 @@ useEffect(() => {
 }, [viagem]);
 
   const saldo = receitas - despesas;
+  const transacoesOrdenadas = viagem
+    ? [...viagem.transacoes].sort((a, b) => {
+        const dataA = obterDataCivilTransacao(a.data)?.getTime();
+        const dataB = obterDataCivilTransacao(b.data)?.getTime();
+        if (dataA === undefined) return dataB === undefined ? 0 : 1;
+        if (dataB === undefined) return -1;
+        return dataB - dataA;
+      })
+    : [];
 
 
   const finalizarViagem = async () => {
@@ -267,6 +308,85 @@ useEffect(() => {
 const confirmarDelecaoTransacao = (id: number) => {
   setIdParaDeletar(id);
   onConfirmOpen();
+};
+
+const abrirEdicaoTransacao = (transacao: Transacao) => {
+  const data = obterDataCivilTransacao(transacao.data);
+  const dataInput = data
+    ? `${data.getFullYear()}-${String(data.getMonth() + 1).padStart(2, "0")}-${String(data.getDate()).padStart(2, "0")}`
+    : "";
+
+  setDadosEdicaoTransacao({
+    data: dataInput,
+    descricao: transacao.descricao,
+    tipo: transacao.tipo,
+    valor: String(transacao.valor),
+    responsavel: transacao.responsavel,
+  });
+  setTransacaoEmEdicao(transacao);
+};
+
+const fecharEdicaoTransacao = () => setTransacaoEmEdicao(null);
+
+const handleSalvarEdicaoTransacao = async () => {
+  if (!viagem || !transacaoEmEdicao) return;
+
+  const descricao = dadosEdicaoTransacao.descricao.trim();
+  const responsavel = dadosEdicaoTransacao.responsavel.trim();
+  const valor = Number(dadosEdicaoTransacao.valor.replace(",", "."));
+
+  if (!dadosEdicaoTransacao.data || !descricao || !responsavel || !Number.isFinite(valor) || valor <= 0) {
+    toast({
+      title: "Preencha todos os campos com valores válidos.",
+      status: "warning",
+      duration: 3000,
+      isClosable: true,
+    });
+    return;
+  }
+
+  const transacoesAtualizadas = viagem.transacoes.map((transacao) =>
+    transacao.id === transacaoEmEdicao.id
+      ? {
+          ...transacao,
+          data: dadosEdicaoTransacao.data,
+          descricao,
+          tipo: dadosEdicaoTransacao.tipo,
+          valor,
+          responsavel,
+        }
+      : transacao
+  );
+
+  setIsSalvandoEdicaoTransacao(true);
+  try {
+    const response = await fetch(`https://backend-frotas.onrender.com/api/viagens/${viagem.id}/transacoes`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(transacoesAtualizadas),
+    });
+
+    if (!response.ok) throw new Error("Erro ao atualizar transação");
+
+    const transacoesSalvas: Transacao[] = await response.json();
+    setViagem({ ...viagem, transacoes: transacoesSalvas });
+    fecharEdicaoTransacao();
+    toast({
+      title: "Transação atualizada com sucesso!",
+      status: "success",
+      duration: 3000,
+      isClosable: true,
+    });
+  } catch {
+    toast({
+      title: "Erro ao atualizar transação",
+      status: "error",
+      duration: 3000,
+      isClosable: true,
+    });
+  } finally {
+    setIsSalvandoEdicaoTransacao(false);
+  }
 };
 
 const handleDeletarTransacao = async () => {
@@ -565,8 +685,8 @@ const gerarRelatorioPDF = () => {
   autoTable(doc, {
     startY: afterFirstTableY,
     head: [["Data", "Descrição", "Tipo", "Valor (R$)", "Responsável"]],
-    body: viagem.transacoes.map((t) => [
-      new Date(t.data).toLocaleDateString("pt-BR"),
+    body: transacoesOrdenadas.map((t) => [
+      formatarDataTransacao(t.data),
       t.descricao,
       t.tipo,
       t.valor.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2  }),
@@ -928,9 +1048,9 @@ return (
                   </Tr>
                 </Thead>
                 <Tbody>
-                  {viagem.transacoes.map((transacao) => (
+                  {transacoesOrdenadas.map((transacao) => (
                     <Tr key={transacao.id} _even={{ bg: "#f9f9f9" }} _hover={{ bg: "#f0f7ff" }}>
-                      <Td borderColor="#e0e0e0" fontSize="13px" py={2}>{new Date(transacao.data).toLocaleDateString("pt-BR")}</Td>
+                      <Td borderColor="#e0e0e0" fontSize="13px" py={2}>{formatarDataTransacao(transacao.data)}</Td>
                       <Td borderColor="#e0e0e0" fontSize="13px" py={2}>
                         <Text>{transacao.descricao}</Text>
                         {transacao.categoriaDespesa && transacao.categoriaDespesa !== "Outra" && (
@@ -976,21 +1096,38 @@ return (
                       </Td>
                       <Td borderColor="#e0e0e0" fontSize="13px" py={2}>{transacao.responsavel}</Td>
                       <Td borderColor="#e0e0e0" py={2}>
-                        <Button
-                          bg="#f9e6e6"
-                          color="#a33d3d"
-                          border="1px solid #e0a8a8"
-                          borderRadius="3px"
-                          fontWeight="normal"
-                          _hover={{ bg: "#f2d6d6" }}
-                          size="xs"
-                          onClick={() => confirmarDelecaoTransacao(transacao.id)}
-                          fontSize="12px"
-                          height="24px"
-                          px={2}
-                        >
-                          Deletar
-                        </Button>
+                        <Flex gap={2}>
+                          <Button
+                            bg="#e6f0f5"
+                            color="#1f5c7a"
+                            border="1px solid #9ec5d9"
+                            borderRadius="3px"
+                            fontWeight="normal"
+                            _hover={{ bg: "#d6e8f0" }}
+                            size="xs"
+                            onClick={() => abrirEdicaoTransacao(transacao)}
+                            fontSize="12px"
+                            height="24px"
+                            px={2}
+                          >
+                            Editar
+                          </Button>
+                          <Button
+                            bg="#f9e6e6"
+                            color="#a33d3d"
+                            border="1px solid #e0a8a8"
+                            borderRadius="3px"
+                            fontWeight="normal"
+                            _hover={{ bg: "#f2d6d6" }}
+                            size="xs"
+                            onClick={() => confirmarDelecaoTransacao(transacao.id)}
+                            fontSize="12px"
+                            height="24px"
+                            px={2}
+                          >
+                            Deletar
+                          </Button>
+                        </Flex>
                       </Td>
                     </Tr>
                   ))}
@@ -1020,6 +1157,15 @@ return (
         isOpen={isOpen}
         onClose={onClose}
         onSalvar={handleSalvarAdiantamento}
+      />
+
+      <ModalEditarTransacao
+        isOpen={Boolean(transacaoEmEdicao)}
+        dados={dadosEdicaoTransacao}
+        isSalvando={isSalvandoEdicaoTransacao}
+        onClose={fecharEdicaoTransacao}
+        onChange={setDadosEdicaoTransacao}
+        onSalvar={handleSalvarEdicaoTransacao}
       />
 
       <AlertDialog
